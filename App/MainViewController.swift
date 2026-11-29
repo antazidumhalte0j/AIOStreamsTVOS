@@ -392,8 +392,6 @@ final class MainViewController: UIViewController, RemoteReceiver {
         lines += AppAnswers.videoLines(player: engine, window: view.window)
         lines.append("")
         lines += MemoryLog.report
-        lines.append("")
-        lines += TopShelf.report
         let held = AetherPlayer.heldSourceConnection
         let priming = AudioOutput.primerEnabled
         let report = lines.joined(separator: "\n")

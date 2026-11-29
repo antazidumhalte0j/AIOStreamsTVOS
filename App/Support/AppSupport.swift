@@ -389,7 +389,7 @@ enum AppAnswers {
         let lines = [
             "AIOStreams for Apple TV \(Identity.version)",
             "tvOS \(UIDevice.current.systemVersion), \(UIDevice.current.model)",
-        ] + videoLines(player: player, window: window) + [""] + MemoryLog.report + TopShelf.report + [
+        ] + videoLines(player: player, window: window) + [""] + MemoryLog.report + [
             "Web app: \(web ?? "unknown")",
             "Server: \(server ?? "none")",
         ]
