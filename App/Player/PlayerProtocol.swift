@@ -142,9 +142,6 @@ struct PlayerSettings: Equatable {
     /// display with Lanczos-3 on the engine's software player (`upscalesFullHDVideo`). Not live channels,
     /// which have a switch of their own (`upscalingLive`).
     var upscalingFullHD = false
-    /// The page's Surround for headphones (patches/web/0107), off by default: surround sound plays as binaural
-    /// stereo for headphones (`AudioShaping.binaural`).
-    var binaural = false
     /// The page's Upscale live channels (patches/web/0107), off by default: a live channel gets both upscaling
     /// stages, super resolution below 1080p and Lanczos-3 at 1080p, whatever the other upscaling switches say,
     /// from the next channel tuned to (`AetherPlayer.options`).
@@ -242,7 +239,6 @@ enum PlayerProtocol {
         let toneMapNits = message.number("hdrToneMapNits") ?? 0
         settings.hdrToneMapNits = hdrToneMapPeaks.contains(toneMapNits) ? toneMapNits : 0
         settings.upscalingFullHD = message.flag("upscalingFullHD") == true
-        settings.binaural = message.flag("binaural") == true
         settings.upscalingLive = message.flag("upscalingLive") == true
         // The page still sends its Cache size (`cacheMb`); the player always buffers as Automatic.
         return settings

@@ -538,10 +538,8 @@ final class AetherPlayer {
     /// Automatic's forward window: 10 minutes of the engine's 4 s segments.
     private static let automaticWindowSegments = 150
 
-    /// The page's channel limit, dialogue boost, night mode and Headphones switch. Shaping needs the decoded
-    /// sound, so any of them costs passthrough and Atmos; 7.1 and Automatic with no boost, night mode off and
-    /// Headphones off shape nothing. Headphones alone keeps the object render (the page's Object audio): the
-    /// rendered bed, heights included, is what goes binaural.
+    /// The page's channel limit, dialogue boost and night mode. Shaping needs the decoded sound, so any of them
+    /// costs passthrough and Atmos; 7.1 and Automatic with no boost and night mode off shape nothing.
     private var shaping: AudioShaping {
         let maxChannels: Int?
         switch settings.audioChannels {
@@ -552,10 +550,7 @@ final class AetherPlayer {
         return AudioShaping(
             maxChannels: maxChannels,
             dialogueGainDB: settings.dialogueBoost,
-            compressor: settings.nightMode ? .night : nil,
-            // Each channel a virtual speaker around the listener (Apple's AUSpatialMixer, no head tracking),
-            // into stereo any headphones play (engine 7.76). A mono or stereo source is left as it is.
-            binaural: settings.binaural
+            compressor: settings.nightMode ? .night : nil
         )
     }
 
@@ -1247,7 +1242,7 @@ final class AetherPlayer {
         // The rest is read at the next load.
         if next.audioDelayMs != old.audioDelayMs { engine.setAudioDelay(next.audioDelayMs / 1000) }
         if next.audioChannels != old.audioChannels || next.dialogueBoost != old.dialogueBoost
-            || next.nightMode != old.nightMode || next.binaural != old.binaural {
+            || next.nightMode != old.nightMode {
             engine.setAudioShaping(shaping)
         }
         // Before the load returns, `loaded` takes it up.
