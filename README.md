@@ -107,6 +107,14 @@ PCM and never Atmos.
   so a receiver shows Atmos (`AtmosOutputActivator`), stops: with it, the bed played nothing in the
   window, with or without a display mode switch. Some receivers may show multichannel PCM rather
   than Atmos for the window. Not yet tried on a receiver.
+- **Surround for headphones** (Settings → Audio → Output on the page, tvOS only, off by default, applied
+  at once; `patches/web/0107-tvos-headphones-and-1080p-and-live-upscaling.patch`): 5.1 and 7.1 sound plays as
+  binaural stereo, each channel a virtual speaker around the listener through Apple's `AUSpatialMixer`,
+  without head tracking (`AudioShaping.binaural`, engine 7.76). The output is plain stereo PCM, so any
+  headphones play it, Bluetooth included, and speakers or a receiver get stereo while it's on. With
+  Object audio on, the rendered bed, heights included, is what goes binaural. Like the other shaping it
+  needs the decoded sound, so E-AC-3 is no longer copied. AirPods and Beats with spatial audio can
+  spatialise multichannel sound themselves, with head tracking, while it's off. Not yet tried on headphones.
 - **What turns Atmos off**: the page's Audio channels set to Stereo or 5.1 (the engine decodes the
   sound to fit), and any output but HDMI, which alone carries Dolby MAT: Bluetooth gets a stereo
   mix, AirPods a spatial render. So does video the engine decodes itself (AV1, which no Apple TV
@@ -491,8 +499,9 @@ Back behaviour and the bundled-player path. It also means:
   player, with FFmpeg, dav1d, libdovi, LibTrueHD, libzvbi, libass and VideoToolbox, rather than mpv
   (`patches/web/0010-tvos-about-names-its-engine.patch`).
 - The settings the app adds or words its own way (the About lines above, Object audio and its
-  Speakers, the Smaller subtitle size, Apply to styled subtitles too's help, Anime upscaling's help,
-  Upscale other video, Dolby Vision profile 7 FEL, HDR10 tone mapping) are in the languages the web
+  Speakers, Surround for headphones, the Smaller subtitle size, Apply to styled subtitles too's help,
+  Anime upscaling's help, Upscale other video, Upscale 1080p video, Upscale live channels, Dolby Vision profile 7 FEL, HDR10
+  tone mapping) are in the languages the web
   app has catalogs for, from the app's own catalog (`src/lib/hosts/shell/tvos-text.ts`,
   `patches/web/0075-tvos-own-settings-text-translated.patch`) rather than Weblate's, so upstream's
   catalog changes never conflict with it. A language without a line there falls back to British
@@ -531,7 +540,22 @@ Back behaviour and the bundled-player path. It also means:
   setting's help says so in place of the official app's description of its shaders
   (`patches/web/0032-tvos-upscaling-help.patch`). **Upscale other video**, a setting of the Apple
   TV app's own under it (off by default), does the same for everything that isn't anime; trailers
-  are never upscaled (`patches/web/0033-tvos-upscale-other-video.patch`).
+  are never upscaled (`patches/web/0033-tvos-upscale-other-video.patch`). **Upscale 1080p video**,
+  another of the app's own under that (off by default, `patches/web/0107-tvos-headphones-and-1080p-and-live-upscaling.patch`),
+  takes SDR 1080p (anything above 720p up to 1920x1080, cropped rips included) to a 4K display with
+  Lanczos-3, which AetherEngine measured at VMAF 94.0 against 85.5 for the Apple TV's own bilinear
+  scaling (`upscalesFullHDVideo`). It moves those videos onto the engine's
+  software player, like the stage below 1080p: E-AC-3 Atmos plays as its bed there and there's no
+  picture in picture, which is why it's a setting of its own. HDR, Dolby Vision, a display no larger
+  than the video, AirPlay, live channels and trailers play as before. With Anime upscaling on too, an
+  anime title keeps line art up to 1080p. Switching it during a video reloads the video where it is.
+  **Upscale live channels**, the last of the three (off by default, same patch), gives a live channel
+  both stages, super resolution below 1080p and Lanczos-3 at 1080p (1080i included, deinterlaced on
+  that player first), whatever the other switches say. The channel then plays on the software player
+  with its own DVR for rewinding, no picture in picture and E-AC-3 Atmos as its bed, and its first
+  seconds pass through while the super resolution model loads (about 4 s cold). A channel the app plays
+  on AVPlayer itself, or one with its audio in a stream of its own, keeps its route. It's read as a
+  channel loads, so a change takes effect from the next channel tuned to.
 - The player's Chapters list keeps each chapter's picture as a data URL rather than a blob URL,
   which tvOS's WebKit draws as a broken picture (`patches/web/0031-tvos-chapter-pictures-as-data-urls.patch`).
 - With Autoplay next episode on, once the countdown to the next episode (or the playlist's next

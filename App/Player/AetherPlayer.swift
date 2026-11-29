@@ -431,16 +431,34 @@ final class AetherPlayer {
         // The page's Anime upscaling for anime, and its Upscale other video (patches/web/0033) for the rest:
         // the engine's super resolution (#846) for SDR video below 1080p, which then plays on its software
         // player. Not the official app's anime shaders, and only on tvOS 26 and later (MetalFX from 27.1);
-        // HDR, Dolby Vision, a source as large as the display, AirPlay and live keep their route, and the
-        // engine logs one `[Upscale]` line why. A trailer plays as it is: it's short, mostly full size, and
-        // a muted preview in a card.
-        options.upscalesLowResolutionVideo = settings.upscaling && !live && !request.isTrailer
+        // HDR, Dolby Vision, a source as large as the display and AirPlay keep their route, and the engine
+        // logs one `[Upscale]` line why. A trailer plays as it is: it's short, mostly full size, and a muted
+        // preview in a card. A live channel goes by the page's Upscale live channels instead (below).
+        // The page's Upscale live channels (patches/web/0107), off by default: a live channel gets both stages, this
+        // one and Lanczos-3 at 1080p (1080i included, deinterlaced on that player first), whatever the other
+        // switches say. It plays on the engine's software player then, with the software live DVR for rewinding,
+        // and the first seconds after tuning in pass through while the super resolution model loads (about 4 s
+        // cold). Not a channel played on AVPlayer itself (`liveOnAVPlayer`), which no stage reaches, nor one
+        // with its audio in a stream of its own, which the engine leaves on its route. Read at each load, so a
+        // change takes effect from the next channel tuned to (`applyUpscaling` is VOD only).
+        let upscalesLive = live && !liveOnAVPlayer && settings.upscalingLive
+        options.upscalesLowResolutionVideo = (live ? upscalesLive : settings.upscaling) && !request.isTrailer
         // Anime plays through the engine's line-art scaler (Anime4K mode A, small, since engine 7.63): it
         // also takes 1080p and 10-bit SDR, which the automatic route can't. Anything else keeps the
-        // automatic route. It is for drawn content only, so it follows the page's anime test.
-        options.upscaleScaler = settings.upscalingAnime ? .lineArt : .automatic
+        // automatic route. It is for drawn content only, so it follows the page's anime test; a live
+        // channel is never taken for anime.
+        options.upscaleScaler = !live && settings.upscalingAnime ? .lineArt : .automatic
+        // The page's Upscale 1080p video (patches/web/0107), off by default: SDR 1080p (anything above 720p up to
+        // 1920x1080, cropped rips included) to a 4K display with Lanczos-3, which the engine measured at VMAF 94.0
+        // against 85.5 for the Apple TV's own bilinear scaling. It moves the video onto the engine's software
+        // player, as the stage below 1080p does: E-AC-3 Atmos plays as its bed there and the app has no picture in
+        // picture for that player, which is why it's a setting of its own, 1080p being most of a library. HDR, Dolby
+        // Vision, a display no larger than the video and AirPlay keep their route. With the stage below 1080p on
+        // too, the engine picks by size: an anime title keeps line art up to 1080p, the rest above 720p gets Lanczos.
+        options.upscalesFullHDVideo = (live ? upscalesLive : settings.upscalingFullHD) && !request.isTrailer
         loadedUpscaling = options.upscalesLowResolutionVideo
-        loadedLineArt = settings.upscalingAnime
+        loadedLineArt = !live && settings.upscalingAnime
+        loadedFullHD = options.upscalesFullHDVideo
         if !settings.hardwareDecoding { options.preferredDecodePath = .software }
         // Dolby Vision plays as its HDR10 / HLG base layer, HDR10+ metadata included, on a TV without Dolby
         // Vision always and on a Dolby Vision TV when the page's Dolby Vision switch is off: no Profile 7 ->
@@ -510,8 +528,10 @@ final class AetherPlayer {
     /// Automatic's forward window: 10 minutes of the engine's 4 s segments.
     private static let automaticWindowSegments = 150
 
-    /// The page's channel limit, dialogue boost and night mode. Shaping needs the decoded sound, so any of them
-    /// costs passthrough and Atmos; 7.1 and Automatic with no boost and night mode off shape nothing.
+    /// The page's channel limit, dialogue boost, night mode and Headphones switch. Shaping needs the decoded
+    /// sound, so any of them costs passthrough and Atmos; 7.1 and Automatic with no boost, night mode off and
+    /// Headphones off shape nothing. Headphones alone keeps the object render (the page's Object audio): the
+    /// rendered bed, heights included, is what goes binaural.
     private var shaping: AudioShaping {
         let maxChannels: Int?
         switch settings.audioChannels {
@@ -522,7 +542,10 @@ final class AetherPlayer {
         return AudioShaping(
             maxChannels: maxChannels,
             dialogueGainDB: settings.dialogueBoost,
-            compressor: settings.nightMode ? .night : nil
+            compressor: settings.nightMode ? .night : nil,
+            // Each channel a virtual speaker around the listener (Apple's AUSpatialMixer, no head tracking),
+            // into stereo any headphones play (engine 7.76). A mono or stereo source is left as it is.
+            binaural: settings.binaural
         )
     }
 
@@ -1214,7 +1237,7 @@ final class AetherPlayer {
         // The rest is read at the next load.
         if next.audioDelayMs != old.audioDelayMs { engine.setAudioDelay(next.audioDelayMs / 1000) }
         if next.audioChannels != old.audioChannels || next.dialogueBoost != old.dialogueBoost
-            || next.nightMode != old.nightMode {
+            || next.nightMode != old.nightMode || next.binaural != old.binaural {
             engine.setAudioShaping(shaping)
         }
         // Before the load returns, `loaded` takes it up.
@@ -1225,28 +1248,34 @@ final class AetherPlayer {
     private var loadedUpscaling = false
     /// And whether it asked for the line-art scaler (`upscaleScaler`).
     private var loadedLineArt = false
+    /// And for `upscalesFullHDVideo`, the page's Upscale 1080p video.
+    private var loadedFullHD = false
 
     /**
-     * The page's upscaling changed for what plays (its shortcut, Anime upscaling or Upscale other video,
-     * or settings that came after the load had read them): the engine rebuilds the session at the playhead
-     * with it, as a change of route needs. A refusal (a session it can't rebuild in place) leaves the video
-     * as it plays.
+     * The page's upscaling changed for what plays (its shortcut, Anime upscaling, Upscale other video or
+     * Upscale 1080p video, or settings that came after the load had read them): the engine rebuilds the
+     * session at the playhead with it, as a change of route needs. A refusal (a session it can't rebuild in
+     * place) leaves the video as it plays.
      */
     private func applyUpscaling() {
         guard let request = current, !ended, !engine.isLive, !request.isTrailer else { return }
         let wanted = settings.upscaling
         let lineArt = settings.upscalingAnime
-        guard wanted != loadedUpscaling || (wanted && lineArt != loadedLineArt) else { return }
+        let fullHD = settings.upscalingFullHD
+        guard wanted != loadedUpscaling || (wanted && lineArt != loadedLineArt) || fullHD != loadedFullHD else { return }
         loadedUpscaling = wanted
         loadedLineArt = lineArt
+        loadedFullHD = fullHD
         let generation = generation
         let name = URL(string: request.url).map(Self.shortened) ?? "the video"
-        EngineLogBook.note("[player] upscaling \(wanted ? (lineArt ? "on, line art" : "on") : "off") for \(name)")
+        EngineLogBook.note("[player] upscaling \(wanted ? (lineArt ? "on, line art" : "on") : "off"), "
+            + "1080p \(fullHD ? "on" : "off") for \(name)")
         Task { [weak self] in
             do {
                 try await self?.engine.reloadAtCurrentPosition {
                     $0.upscalesLowResolutionVideo = wanted
                     $0.upscaleScaler = lineArt ? .lineArt : .automatic
+                    $0.upscalesFullHDVideo = fullHD
                 }
                 guard let self, generation == self.generation else { return }
                 if self.paused { self.engine.pause() } else { self.engine.play() }
@@ -2187,10 +2216,18 @@ final class AetherPlayer {
      */
     private var upscalingSummary: String? {
         guard let upscale = engine.activeUpscale else {
-            return loadedUpscaling ? "not used for this video (the engine's [Upscale] line says why)" : nil
+            return loadedUpscaling || loadedFullHD
+                ? "not used for this video (the engine's [Upscale] line says why)" : nil
         }
         let from = "\(Int(upscale.sourceSize.width))x\(Int(upscale.sourceSize.height))"
         let to = "\(Int(upscale.targetSize.width))x\(Int(upscale.targetSize.height))"
+        if upscale.scaler == .lanczos {
+            // The page's Upscale 1080p video: one pass along the rows and one down the columns, six taps each.
+            // Nothing sits below it, so a stage that overruns its frame budget switches off.
+            var line = "\(from) to \(to): Lanczos-3"
+            if let reason = upscale.disabledReason { line = "off (\(reason)), was \(line)" }
+            return line
+        }
         if upscale.scaler == .lineArt {
             // Anime4K's own networks, 2x, then a resample to the target where 2x doesn't land on it. When
             // it overruns the frame budget the engine drops its restore pass first, then falls back to
