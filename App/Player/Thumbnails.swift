@@ -24,6 +24,14 @@ final class Thumbnails {
     private var url: String?
     private var file = 0
     private var extractor: FrameExtractor?
+    /**
+     * An Xtream catch-up archive (`Timeshift`), which addresses time rather than bytes: it answers a byte
+     * range with the programme from its start, so the extractor's seeks all landed there and every picture
+     * was the programme's first. Its pictures come a minute at a time instead, each from the archive asked
+     * for from that minute, as the player seeks it (`AetherPlayer.seek`).
+     */
+    private var archive: Timeshift?
+    private var headers: [String: String] = [:]
     /// The newest ask not yet answered, in rounded milliseconds, and the picture showing then.
     private var wanted: (ms: Int64, showing: Int64?)?
     private var working = false
@@ -49,18 +57,26 @@ final class Thumbnails {
             close()
             guard let address = URL(string: url) else { return }
             self.url = url
+            self.headers = headers
             file += 1
+            archive = engine.isLive ? nil : Timeshift(url)
             // A live channel's pictures come from what the engine keeps of its rewind window
             // (`liveScrubThumbnail`): a second connection could take the provider's only one from the player.
-            if !engine.isLive { extractor = engine.makeFrameExtractor(url: address, httpHeaders: headers) }
+            // An archive opens one for each minute asked for (`pump`).
+            if !engine.isLive, archive == nil {
+                extractor = engine.makeFrameExtractor(url: address, httpHeaders: headers)
+            }
         }
         stayOpen()
-        guard extractor != nil || engine.isLive else { return }
+        guard extractor != nil || engine.isLive || archive != nil else { return }
         guard let positionMs else {
             if let extractor { Task { await extractor.prewarm() } }
             return
         }
-        let ms = Int64(max(0, positionMs) / 1000) * 1000
+        // An archive's pictures are by the minute, the finest start it takes, and within its length.
+        let ms = archive.map { archive in
+            Int64(min(max(0, Int(positionMs / 60_000)), archive.minutes - 1)) * 60_000
+        } ?? Int64(max(0, positionMs) / 1000) * 1000
         let showing = showingMs.map { Int64($0.rounded()) }
         if ThumbnailStore.has(path(ms)) {
             wanted = nil
@@ -82,6 +98,8 @@ final class Thumbnails {
         retry = nil
         if let extractor { Task { await extractor.shutdown() } }
         extractor = nil
+        archive = nil
+        headers = [:]
         url = nil
         wanted = nil
         failed = []
@@ -92,16 +110,24 @@ final class Thumbnails {
     }
 
     private func pump() {
-        guard !working, let ask = wanted, extractor != nil || engine.isLive else { return }
+        guard !working, let ask = wanted, extractor != nil || engine.isLive || archive != nil else { return }
         wanted = nil
         working = true
         let file = file
         let extractor = extractor, engine = engine
+        // The archive from the minute asked for: its first picture is that minute's.
+        let minuteAddress = archive.flatMap { URL(string: $0.address(from: Int(ask.ms / 60_000))) }
+        let headers = headers
         Task { [weak self] in
             let seconds = Double(ask.ms) / 1000
             let picture: CGImage?
             if let extractor {
                 picture = await extractor.thumbnail(at: seconds, maxWidth: Self.width)
+            } else if let minuteAddress {
+                // One connection for the one picture, closed again at once.
+                let minute = engine.makeFrameExtractor(url: minuteAddress, httpHeaders: headers)
+                picture = await minute.thumbnail(at: 0, maxWidth: Self.width)
+                await minute.shutdown()
             } else {
                 picture = await engine.liveScrubThumbnail(atSessionSeconds: seconds, maxWidth: Self.width)
             }
@@ -152,7 +178,8 @@ final class Thumbnails {
         retry?.cancel()
         let item = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
-                guard let self, self.wanted == nil, self.extractor != nil, !self.hasNone else { return }
+                guard let self, self.wanted == nil, self.extractor != nil || self.archive != nil, !self.hasNone
+                else { return }
                 self.wanted = ask
                 self.pump()
             }
