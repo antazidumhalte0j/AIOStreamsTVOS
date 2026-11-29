@@ -388,8 +388,8 @@ again.
   says so with the list (`merged` on `watch-next`, `patches/web/0074-tvos-top-shelf-merges-next-up.patch`)
   and sends it again when the setting changes.
 - **Top Shelf**, in a Home screen card of its own after the Home card in the settings, a setting
-  of the Apple TV app's own for this Apple TV, picks what it shows: Continue watching and next up with their landscape pictures (the
-  default), the same titles as movie and show posters (an episode shows its show's), or Off, which
+  of the Apple TV app's own for this Apple TV, picks how it shows them: as **Thumbnails**, each title's landscape picture (the
+  default), as **Posters**, each movie's or show's poster (an episode shows its show's), or Off, which
   leaves the Top Shelf image. The page sends the choice with the list (`shelf` on `watch-next`, and
   each title's `poster`, `patches/web/0104-tvos-top-shelf-setting.patch`).
 - Selecting a title opens its page in the app (`aiostreams://item/…`); Play plays it, from where it
