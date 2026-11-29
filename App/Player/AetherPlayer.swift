@@ -88,6 +88,9 @@ final class AetherPlayer {
      */
     private var timeshiftMinutes = 0
     private var timeshiftOffset: Double { Double(timeshiftMinutes) * 60 }
+    /// Where in a catch-up programme the address now playing starts, in seconds, for the seek bar's pictures
+    /// (`Thumbnails`), which the engine's own seconds run from. 0 for anything else.
+    var catchUpOffsetSeconds: Double { timeshiftOffset }
     /// Where in that address the seek that asked for it lands, once the read holds it (`land(within:)`).
     private var landWithin: Double?
     /// A seek the engine was asked for on such a source, which a refusal asks the archive again for (`seekEvent`).

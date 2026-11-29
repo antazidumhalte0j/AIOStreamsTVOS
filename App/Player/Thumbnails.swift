@@ -20,6 +20,8 @@ import QuartzCore
 final class Thumbnails {
     private let send: (Message) -> Void
     private let engine: AetherEngine
+    /// Where in a catch-up programme the address now playing starts, in seconds (`AetherPlayer.catchUpOffsetSeconds`).
+    private let catchUpOffset: () -> Double
 
     private var url: String?
     private var file = 0
@@ -27,8 +29,11 @@ final class Thumbnails {
     /**
      * An Xtream catch-up archive (`Timeshift`), which addresses time rather than bytes: it answers a byte
      * range with the programme from its start, so the extractor's seeks all landed there and every picture
-     * was the programme's first. Its pictures come a minute at a time instead, each from the archive asked
-     * for from that minute, as the player seeks it (`AetherPlayer.seek`).
+     * was the programme's first. Its pictures come first from what the player already holds of it
+     * (`scrubThumbnail`), which needs no connection of its own: what has played and is buffered since the
+     * last seek. Elsewhere, a minute at a time, each from the archive asked for from that minute, as the
+     * player seeks it (`AetherPlayer.seek`): a connection of its own for each, which a panel allowing one
+     * connection may refuse.
      */
     private var archive: Timeshift?
     private var headers: [String: String] = [:]
@@ -46,8 +51,9 @@ final class Thumbnails {
     private var retry: DispatchWorkItem?
     private var idle: DispatchWorkItem?
 
-    init(engine: AetherEngine, send: @escaping (Message) -> Void) {
+    init(engine: AetherEngine, catchUpOffset: @escaping () -> Double, send: @escaping (Message) -> Void) {
         self.engine = engine
+        self.catchUpOffset = catchUpOffset
         self.send = send
     }
 
@@ -73,10 +79,10 @@ final class Thumbnails {
             if let extractor { Task { await extractor.prewarm() } }
             return
         }
-        // An archive's pictures are by the minute, the finest start it takes, and within its length.
-        let ms = archive.map { archive in
-            Int64(min(max(0, Int(positionMs / 60_000)), archive.minutes - 1)) * 60_000
-        } ?? Int64(max(0, positionMs) / 1000) * 1000
+        // By the second, as other files; an archive's within its length. Where only its minute's picture
+        // can be had, that is the answer (`pump`).
+        var ms = Int64(max(0, positionMs) / 1000) * 1000
+        if let archive { ms = min(ms, Int64(archive.minutes * 60 - 1) * 1000) }
         let showing = showingMs.map { Int64($0.rounded()) }
         if ThumbnailStore.has(path(ms)) {
             wanted = nil
@@ -115,19 +121,35 @@ final class Thumbnails {
         working = true
         let file = file
         let extractor = extractor, engine = engine
-        // The archive from the minute asked for: its first picture is that minute's.
-        let minuteAddress = archive.flatMap { URL(string: $0.address(from: Int(ask.ms / 60_000))) }
+        let archive = archive
+        // The programme's seconds the address now playing starts at, which the engine's own run from.
+        let offset = archive != nil ? catchUpOffset() : 0
         let headers = headers
         Task { [weak self] in
             let seconds = Double(ask.ms) / 1000
-            let picture: CGImage?
+            var picture: CGImage?
+            // The picture is kept and sent under this: the ask's own second, or for an archive's minute, the minute's.
+            var keep = ask.ms
             if let extractor {
                 picture = await extractor.thumbnail(at: seconds, maxWidth: Self.width)
-            } else if let minuteAddress {
-                // One connection for the one picture, closed again at once.
-                let minute = engine.makeFrameExtractor(url: minuteAddress, httpHeaders: headers)
-                picture = await minute.thumbnail(at: 0, maxWidth: Self.width)
-                await minute.shutdown()
+            } else if let archive {
+                // What the player holds since the last seek: the picture at the second, with no connection.
+                let within = seconds - offset
+                if within >= 0, engine.supportsCacheBackedStills {
+                    picture = await engine.scrubThumbnail(atSeconds: within, maxWidth: Self.width)
+                }
+                if picture == nil {
+                    let minute = min(Int(ask.ms / 60_000), archive.minutes - 1)
+                    keep = Int64(minute) * 60_000
+                    // The minute's picture, made once and then kept; else the archive from that minute,
+                    // one connection for the one picture, closed again at once.
+                    if !ThumbnailStore.has(Self.path(file: file, ms: keep)),
+                       let address = URL(string: archive.address(from: minute)) {
+                        let fresh = engine.makeFrameExtractor(url: address, httpHeaders: headers)
+                        picture = await fresh.thumbnail(at: 0, maxWidth: Self.width)
+                        await fresh.shutdown()
+                    }
+                }
             } else {
                 picture = await engine.liveScrubThumbnail(atSessionSeconds: seconds, maxWidth: Self.width)
             }
@@ -135,12 +157,13 @@ final class Thumbnails {
             guard let self else { return }
             self.working = false
             guard file == self.file else { return self.pump() }
-            if let jpeg {
+            let kept = ThumbnailStore.has(self.path(keep))
+            if jpeg != nil || kept {
                 self.madeOne = true
                 self.tries[ask.ms] = nil
-                ThumbnailStore.keep(self.path(ask.ms), jpeg)
+                if let jpeg { ThumbnailStore.keep(self.path(keep), jpeg) }
                 // A newer ask went past this one; it's kept for when the row comes back to it.
-                if self.wanted == nil, ask.ms != ask.showing { self.answer(ask.ms) }
+                if self.wanted == nil, keep != ask.showing { self.answer(keep) }
             } else {
                 self.missed(ask)
             }
@@ -200,6 +223,10 @@ final class Thumbnails {
     }
 
     private func path(_ ms: Int64) -> String {
+        Self.path(file: file, ms: ms)
+    }
+
+    private static func path(file: Int, ms: Int64) -> String {
         "\(ThumbnailStore.prefix)\(file)-\(ms).jpg"
     }
 

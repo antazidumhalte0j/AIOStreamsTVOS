@@ -29,7 +29,11 @@ final class PlayerChannel: PlayerListener {
         self.send = send
         self.showVideo = showVideo
         nowPlaying = NowPlaying(engine: player.engine, send: send)
-        thumbnails = Thumbnails(engine: player.engine, send: send)
+        thumbnails = Thumbnails(
+            engine: player.engine,
+            catchUpOffset: { [weak player] in player?.catchUpOffsetSeconds ?? 0 },
+            send: send
+        )
         player.listener = self
     }
 
