@@ -169,6 +169,11 @@ final class AetherPlayer {
         // The app plays no other sound, so the session goes when playback does; otherwise a
         // receiver can keep repeating the last Atmos frame after the player is gone.
         engine.deactivatesAudioSessionOnStop = true
+        // A video paused on the way to the Home screen (the app pauses it as it loses focus) keeps its session
+        // through the background, so coming back doesn't open it again (`becameActive`). It doesn't play in the
+        // background. Where tvOS took the decoder all the same, the engine says so (`needsForegroundVideoRestore`)
+        // and the video is opened again as before.
+        engine.retainsVideoPipelineWhenBackgrounded = true
         engine.bind(view: view)
         subtitles.videoRect = { [weak self] in self?.videoRect() ?? .zero }
         subtitles.videoSize = { [weak self] in
@@ -522,6 +527,11 @@ final class AetherPlayer {
         // A text subtitle rendition AVPlayer can show itself, for the picture-in-picture window, where the
         // app's overlay can't go. Selected only while the window shows (`setPictureInPicture`).
         options.prepareNativeSubtitles = true
+        // A picture that stops moving on AVPlayer while the clock runs on (SDR, the engine's own segments): the
+        // engine repairs it at the position it's at, a bounded number of times, re-armed only by healthy
+        // pictures. Not in picture in picture, while paused, seeking or buffering, nor on AirPlay; it needs
+        // `pictureInPictureActive` set from the window's start to its end or failure (`setPictureInPicture`).
+        options.nativeVideoFrameRecovery = true
         return options
     }
 
@@ -2067,10 +2077,11 @@ final class AetherPlayer {
     // MARK: Background
 
     /**
-     * tvOS gives the decoder back when the app leaves the screen, so the
-     * engine lets the video go then (it would otherwise wedge tvOS's media
-     * server across a long suspension), and it's opened again here, paused
-     * where it was, as the app paused it on leaving.
+     * tvOS gives the decoder back when the app leaves the screen. A video the app paused on leaving keeps
+     * its session (`retainsVideoPipelineWhenBackgrounded`) and comes back as it was; one the engine let go
+     * all the same (`needsForegroundVideoRestore`) is opened again here, paused where it was. Without the
+     * retention the engine let every video go, as it could otherwise wedge tvOS's media server across a
+     * long suspension.
      */
     private func enteredBackground() {
         leftWithFile = current != nil && !ended
@@ -2092,6 +2103,13 @@ final class AetherPlayer {
             guard let self, generation == self.generation else { return }
             // The link has likely gone back to stereo while the app was away.
             if self.primes { AudioOutput.startPrimer() }
+            // The paused session came through the background whole: nothing to open again.
+            if !self.engine.needsForegroundVideoRestore {
+                EngineLogBook.note("[player] back from the background: the paused video kept its session")
+                if !self.paused { self.engine.play() }
+                self.settleAudio(after: 3)
+                return
+            }
             do {
                 // It keeps the options and the transport, so a paused video comes back paused.
                 try await self.engine.reloadAtCurrentPosition()
