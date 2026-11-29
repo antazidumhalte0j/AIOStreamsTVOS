@@ -609,8 +609,16 @@ final class SubtitleOverlay: UIView {
         let boxed = look?.box == true ? look.flatMap({ Self.parseColor($0.backColor) }) : nil
         let pad: CGFloat = boxed != nil ? Self.linePadding * Self.fontUnits * CGFloat(look?.scale ?? 1) * unit : 0
         let maxWidth = rect.width - 2 * margin - 2 * pad
-        var size = label.sizeThatFits(CGSize(width: maxWidth, height: .greatestFiniteMagnitude))
-        size.width = min(size.width, maxWidth)
+        var size: CGSize
+        var lines: [CGRect] = []
+        if boxed != nil, let laidOut = Self.lineLayout(of: label.attributedText, maxWidth: maxWidth) {
+            // The label takes the size of the layout its boxes come from, so it wraps where they do.
+            size = laidOut.size
+            lines = laidOut.lines
+        } else {
+            size = label.sizeThatFits(CGSize(width: maxWidth, height: .greatestFiniteMagnitude))
+            size.width = min(size.width, maxWidth)
+        }
 
         // The cue's place on the screen; with a background, a box behind each of its lines, as the official
         // Android app's ExoPlayer draws one (`CaptionStyleCompat`'s background colour, `SubtitlePainter`), rather
@@ -618,7 +626,7 @@ final class SubtitleOverlay: UIView {
         let box = UIView()
         let boxSize = CGSize(width: size.width + 2 * pad, height: size.height)
         if let boxed {
-            for line in Self.lineRects(of: label.attributedText, width: size.width) {
+            for line in lines {
                 // The label sits `pad` in, so a line's box starts at its text's own x.
                 let back = UIView(frame: CGRect(
                     x: line.minX, y: line.minY, width: line.width + 2 * pad, height: line.height))
@@ -672,12 +680,41 @@ final class SubtitleOverlay: UIView {
     private static let lineCornerRadius: CGFloat = 2
 
     /**
-     * Where each line of `text` lies when it wraps at `width`, as the label lays it out: TextKit with the
-     * label's wrapping and no padding at the container's edges. Each rect spans its line's height, so the
-     * boxes of consecutive lines meet without overlapping, and its text's width, aligned as the text is.
+     * The text's size wrapped at `maxWidth`, and where each of its lines lies at that size, both from one
+     * TextKit layout. The boxes were laid out at the width the label measured for itself, which TextKit could
+     * find a fraction too narrow for the widest line and wrap a word more: the boxes then stood for three lines
+     * behind a label drawing two, the first one short and the last below the text. The label now takes this
+     * size, with a point to spare so its own measure never wraps sooner, and the lines are laid out again at
+     * that width, which wraps them as at `maxWidth` and places them as the label aligns them.
      */
-    private static func lineRects(of text: NSAttributedString?, width: CGFloat) -> [CGRect] {
-        guard let text, text.length > 0 else { return [] }
+    private static func lineLayout(of text: NSAttributedString?, maxWidth: CGFloat) -> (size: CGSize, lines: [CGRect])? {
+        guard let text, text.length > 0, maxWidth > 0 else { return nil }
+        let used = usedRect(of: text, width: maxWidth)
+        let width = min(maxWidth, ceil(used.width) + 1)
+        let lines = lineRects(of: text, width: width)
+        let height = ceil(lines.map(\.maxY).max() ?? used.height)
+        return (CGSize(width: width, height: max(height, ceil(used.height))), lines)
+    }
+
+    private static func usedRect(of text: NSAttributedString, width: CGFloat) -> CGRect {
+        let storage = NSTextStorage(attributedString: text)
+        let layout = NSLayoutManager()
+        let container = NSTextContainer(size: CGSize(width: width, height: .greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        container.lineBreakMode = .byWordWrapping
+        layout.addTextContainer(container)
+        storage.addLayoutManager(layout)
+        layout.ensureLayout(for: container)
+        return layout.usedRect(for: container)
+    }
+
+    /**
+     * Where each line of `text` lies when it wraps at `width`: TextKit with the label's wrapping and no
+     * padding at the container's edges. Each rect spans its line's height, so the boxes of consecutive lines
+     * meet without overlapping, and its text's width, aligned as the text is.
+     */
+    private static func lineRects(of text: NSAttributedString, width: CGFloat) -> [CGRect] {
+        guard text.length > 0 else { return [] }
         let storage = NSTextStorage(attributedString: text)
         let layout = NSLayoutManager()
         let container = NSTextContainer(size: CGSize(width: width, height: .greatestFiniteMagnitude))
