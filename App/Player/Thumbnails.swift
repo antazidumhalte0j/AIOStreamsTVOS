@@ -10,6 +10,8 @@ import QuartzCore
  * position, the newest ask wins, the picture in `showingMs` isn't sent again,
  * and each picture is a JPEG the page loads from `/thumbnail/<file>-<ms>.jpg`.
  *
+ * Where the player already holds the position, the engine makes the picture
+ * from that (`scrubThumbnail`), asking the source for nothing. Elsewhere
  * AetherEngine's FrameExtractor makes them: a decoder of its own on the file,
  * which seeks to the keyframe at or before a position, tone maps HDR and
  * Dolby Vision to SDR, and backs off while the playing video is short of data.
@@ -131,7 +133,14 @@ final class Thumbnails {
             // The picture is kept and sent under this: the ask's own second, or for an archive's minute, the minute's.
             var keep = ask.ms
             if let extractor {
-                picture = await extractor.thumbnail(at: seconds, maxWidth: Self.width)
+                // What the player holds of the file first, which asks the source for nothing: the first
+                // keyframe of the segment that holds the position. Past that, the extractor's own reading.
+                if engine.supportsCacheBackedStills {
+                    picture = await engine.scrubThumbnail(atSeconds: seconds, maxWidth: Self.width)
+                }
+                if picture == nil {
+                    picture = await extractor.thumbnail(at: seconds, maxWidth: Self.width)
+                }
             } else if let archive {
                 // What the player holds since the last seek: the picture at the second, with no connection.
                 let within = seconds - offset
