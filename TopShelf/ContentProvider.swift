@@ -15,19 +15,24 @@ final class ContentProvider: TVTopShelfContentProvider {
         // Off in the page's Top Shelf setting (patches/web/0104): the Top Shelf image, as with nothing to show.
         // With no list in any group, the extension's own copy of the last one it read stands in, as after an
         // update that left the App Groups empty until the app runs.
-        let snapshot: TopShelfStore.Snapshot
-        if TopShelfStore.hasList {
-            snapshot = TopShelfStore.remember()
-        } else if let kept = TopShelfStore.remembered() {
-            snapshot = kept
-        } else {
+        //
+        // tvOS waits on this answer, so only what it needs comes before it: one pass over the groups. The
+        // copy and the note go after it. Done first, with five passes over every group, they could hold the
+        // first answer after an update, when each group's container and settings are read cold, past what
+        // tvOS waits for; that would explain the Top Shelf image staying until focus moved away and back,
+        // a few times over (unmeasured).
+        let read = TopShelfStore.readSnapshot()
+        guard let snapshot = read ?? TopShelfStore.remembered() else {
+            completionHandler(nil)
             TopShelfStore.noteAsked(shown: 0)
-            return completionHandler(nil)
+            return
         }
         let style = TopShelfStyle(rawValue: snapshot.style) ?? .thumbnails
         guard style != .off else {
+            completionHandler(nil)
+            if let read { TopShelfStore.remember(read) }
             TopShelfStore.noteAsked(shown: 0)
-            return completionHandler(nil)
+            return
         }
         let items = snapshot.items
         posters = style == .posters
@@ -40,8 +45,10 @@ final class ContentProvider: TVTopShelfContentProvider {
                 section(text.continueWatching, items.filter(\.resumes)),
                 section(text.nextUp, items.filter { !$0.resumes }),
             ]).compactMap { $0 }
-        TopShelfStore.noteAsked(shown: sections.reduce(0) { $0 + $1.items.count })
         completionHandler(sections.isEmpty ? nil : TVTopShelfSectionedContent(sections: sections))
+        // After the answer: the copy for an update that empties the groups, and the note for the app menu.
+        if let read { TopShelfStore.remember(read) }
+        TopShelfStore.noteAsked(shown: sections.reduce(0) { $0 + $1.items.count })
     }
 
     private func section(_ title: String, _ items: [TopShelfItem]) -> TVTopShelfItemCollection<TVTopShelfSectionedItem>? {

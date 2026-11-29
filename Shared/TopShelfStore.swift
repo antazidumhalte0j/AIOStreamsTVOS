@@ -123,13 +123,14 @@ enum TopShelfStore {
     /// Where the last write went: how many groups' settings and folders took it.
     private(set) static var lastWrite = (settings: 0, files: 0)
 
-    /// Into every group's settings and folder; true if any took it.
-    private static func write(_ data: Data, as name: String) -> Bool {
+    /// Into every group's settings and folder; true if any took it. `synchronizes` waits for each group's
+    /// settings to reach the disk, as the app's lists do; the extension's note doesn't need to.
+    private static func write(_ data: Data, as name: String, synchronizes: Bool = true) -> Bool {
         let now = Date()
         var settings = 0
         for suite in suites {
             suite.set(["data": data, "date": now], forKey: settingsKey(name))
-            if suite.synchronize() { settings += 1 }
+            if !synchronizes || suite.synchronize() { settings += 1 }
         }
         var files = 0
         for folder in folders {
@@ -202,15 +203,51 @@ enum TopShelfStore {
             .appendingPathComponent("TopShelfSnapshot.json")
     }
 
-    /// The list and settings as read from the App Groups now, kept for when they can't be read.
-    @discardableResult
-    static func remember() -> Snapshot {
-        let snapshot = Snapshot(items: load(), merged: merged, style: style.rawValue, language: language)
-        guard let url = snapshotURL else { return snapshot }
-        guard let data = try? JSONEncoder().encode(snapshot) else { return snapshot }
-        if let old = try? Data(contentsOf: url), old == data { return snapshot }
+    /**
+     * The list and what it's shown with, newest of each across the App Groups, read in one pass over every
+     * group's settings and folder; nil when no group holds a list. For the extension, whose answer to tvOS
+     * waits on it: read as `hasList`, `load`, `merged`, `style` and `language` do, it was five passes over
+     * every group, and the first time after an update each group's container and settings are read cold.
+     */
+    static func readSnapshot() -> Snapshot? {
+        let names = [listName, mergedName, styleName, languageName]
+        var newest: [String: (data: Data, date: Date)] = [:]
+        func offer(_ name: String, _ data: Data, _ date: Date) {
+            if let held = newest[name], held.date >= date { return }
+            newest[name] = (data, date)
+        }
+        for suite in suites {
+            for name in names {
+                guard let saved = suite.dictionary(forKey: settingsKey(name)),
+                      let data = saved["data"] as? Data, let date = saved["date"] as? Date else { continue }
+                offer(name, data, date)
+            }
+        }
+        for folder in folders {
+            for name in names {
+                let url = folder.appendingPathComponent(name)
+                guard let date = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+                      let data = try? Data(contentsOf: url) else { continue }
+                offer(name, data, date)
+            }
+        }
+        guard let list = newest[listName]?.data else { return nil }
+        func text(_ name: String) -> String? { newest[name].flatMap { String(data: $0.data, encoding: .utf8) } }
+        // As `load`, `merged`, `style` and `language` read them.
+        return Snapshot(
+            items: (try? JSONDecoder().decode([TopShelfItem].self, from: list)) ?? [],
+            merged: text(mergedName) == "1",
+            style: (text(styleName).flatMap(TopShelfStyle.init(rawValue:)) ?? .thumbnails).rawValue,
+            language: text(languageName).flatMap { $0.isEmpty ? nil : $0 } ?? "en-GB"
+        )
+    }
+
+    /// The extension's own copy of what it last read from the App Groups, for when they can't be read;
+    /// written only when it changed.
+    static func remember(_ snapshot: Snapshot) {
+        guard let url = snapshotURL, let data = try? JSONEncoder().encode(snapshot) else { return }
+        if let old = try? Data(contentsOf: url), old == data { return }
         try? data.write(to: url, options: .atomic)
-        return snapshot
     }
 
     /// What `remember` kept, if anything.
@@ -219,10 +256,11 @@ enum TopShelfStore {
         return try? JSONDecoder().decode(Snapshot.self, from: data)
     }
 
-    /// The extension notes when tvOS asked it for the Top Shelf, and what it showed.
+    /// The extension notes when tvOS asked it for the Top Shelf, and what it showed; after its answer, and
+    /// without waiting for the settings to reach the disk, as nothing waits on the note.
     static func noteAsked(shown: Int) {
         let line = "\(ISO8601DateFormatter().string(from: Date())) \(shown)"
-        _ = write(Data(line.utf8), as: askedName)
+        _ = write(Data(line.utf8), as: askedName, synchronizes: false)
     }
 
     /// When tvOS last asked the extension, and how many titles it showed then.
