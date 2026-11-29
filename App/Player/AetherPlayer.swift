@@ -546,7 +546,8 @@ final class AetherPlayer {
         if speed != 1 { engine.setRate(Float(speed)) }
         applyVolume()
         // The fonts the file carries for its ASS subtitles, before a track is picked; libass needs them for the
-        // signs and typesetting. Read once the file has opened, so a track picked during the load starts over.
+        // signs and typesetting. Those read at open are here now, so a track picked during the load starts
+        // over; any the engine reads later come through `$fontAttachments` (`watch`).
         subtitles.setFonts(engine.fontAttachments)
         pickSubtitle(request)
         reportTracks()
@@ -1514,6 +1515,14 @@ final class AetherPlayer {
             .store(in: &watching)
         engine.$subtitleCues
             .sink { [weak self] cues in self?.subtitles.setCues(cues) }
+            .store(in: &watching)
+        // The file's attached fonts, for libass. Since engine 7.75 (AE#1129) a Matroska file's are read once
+        // its first frame is up rather than at open, so they can come after the load; a new set starts the
+        // ASS track over with them (`SubtitleOverlay.setFonts`). On a held source connection, the default
+        // here, the engine still reads them at open.
+        engine.$fontAttachments
+            .removeDuplicates()
+            .sink { [weak self] fonts in self?.subtitles.setFonts(fonts) }
             .store(in: &watching)
         // Whether the track's cues are ASS event lines, and the header libass styles them with: an
         // embedded track's from the container, a file's from its own decode.
