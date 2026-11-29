@@ -13,16 +13,28 @@ final class ContentProvider: TVTopShelfContentProvider {
         // extension can read it (the app not opened since it was installed, or a signing that gave
         // the two no App Group in common), tvOS shows the Top Shelf image; the app menu lists the groups.
         // Off in the page's Top Shelf setting (patches/web/0104): the Top Shelf image, as with nothing to show.
-        guard TopShelfStore.hasList, TopShelfStore.style != .off else {
+        // With no list in any group, the extension's own copy of the last one it read stands in, as after an
+        // update that left the App Groups empty until the app runs.
+        let snapshot: TopShelfStore.Snapshot
+        if TopShelfStore.hasList {
+            snapshot = TopShelfStore.remember()
+        } else if let kept = TopShelfStore.remembered() {
+            snapshot = kept
+        } else {
             TopShelfStore.noteAsked(shown: 0)
             return completionHandler(nil)
         }
-        let items = TopShelfStore.load()
-        posters = TopShelfStore.style == .posters
+        let style = TopShelfStyle(rawValue: snapshot.style) ?? .thumbnails
+        guard style != .off else {
+            TopShelfStore.noteAsked(shown: 0)
+            return completionHandler(nil)
+        }
+        let items = snapshot.items
+        posters = style == .posters
         // The rows' titles in the page's language, as its home page words them.
-        let text = TopShelfText.text(for: TopShelfStore.language)
+        let text = TopShelfText.text(for: snapshot.language)
         // With the page's "Merge Continue Watching and Next Up" on, one row in the home page's order.
-        let sections = (TopShelfStore.merged
+        let sections = (snapshot.merged
             ? [section(text.continueWatching, items)]
             : [
                 section(text.continueWatching, items.filter(\.resumes)),

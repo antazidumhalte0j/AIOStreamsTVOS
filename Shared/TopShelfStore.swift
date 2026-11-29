@@ -186,6 +186,39 @@ enum TopShelfStore {
         return write(data, as: listName)
     }
 
+    /// Everything the Top Shelf draws from, as the extension last read it from an App Group.
+    struct Snapshot: Codable {
+        var items: [TopShelfItem]
+        var merged: Bool
+        var style: String
+        var language: String
+    }
+
+    /// The extension's own copy, in its own container rather than an App Group's. A sideloading tool that
+    /// renames the groups when it re-signs for an update leaves the new groups empty until the app runs;
+    /// the extension's container goes by its bundle ID, so this copy is still there.
+    private static var snapshotURL: URL? {
+        try? FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+            .appendingPathComponent("TopShelfSnapshot.json")
+    }
+
+    /// The list and settings as read from the App Groups now, kept for when they can't be read.
+    @discardableResult
+    static func remember() -> Snapshot {
+        let snapshot = Snapshot(items: load(), merged: merged, style: style.rawValue, language: language)
+        guard let url = snapshotURL else { return snapshot }
+        guard let data = try? JSONEncoder().encode(snapshot) else { return snapshot }
+        if let old = try? Data(contentsOf: url), old == data { return snapshot }
+        try? data.write(to: url, options: .atomic)
+        return snapshot
+    }
+
+    /// What `remember` kept, if anything.
+    static func remembered() -> Snapshot? {
+        guard let url = snapshotURL, let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(Snapshot.self, from: data)
+    }
+
     /// The extension notes when tvOS asked it for the Top Shelf, and what it showed.
     static func noteAsked(shown: Int) {
         let line = "\(ISO8601DateFormatter().string(from: Date())) \(shown)"

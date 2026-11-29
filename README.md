@@ -397,7 +397,9 @@ again.
 - The list is as of the app's last run: the page asks the server again a couple of seconds after
   the app leaves the screen, and the app stays awake that long.
 - With nothing to show, or no list from the app where the extension can read it (the app not yet
-  opened, or no App Group in common), tvOS shows the Top Shelf image instead.
+  opened, or no App Group in common), tvOS shows the Top Shelf image instead. Each time the extension
+  reads a list it keeps a copy in its own container, which a re-sign that renames the App Groups
+  leaves alone, and shows that copy until the app saves a new list (as after an update).
 - The App Group is `group.io.github.aiostreams.tvos`. The CI build ad-hoc signs the app and the
   extension with it, so a sideloading tool can carry it over when it re-signs. Some tools swap it
   for generic groups (`group.<hash>.1` to `.5`) in no set order, so the app writes the list to every
