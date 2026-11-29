@@ -490,6 +490,14 @@ final class AetherPlayer {
         // against 2.2 s over a 6 Mbit/s origin, with fewer early rebuffers. It is off by default in the
         // engine, and ignored for live, `nativeRemoteHLS` and the software player.
         options.progressiveSegmentDelivery = !live
+        // A video stopped (back to its page) keeps its segments on disk, and a Resume of the same file plays
+        // from them, fetching only what's missing (AE#1095): the engine measured the clock moving 0.7 s after
+        // the reopen against 3.7 s. One kept video per process, in the disk budget it had while playing. Only
+        // the same address with the same options takes it, so a link made afresh for each play, or a pause
+        // before leaving (`autoplay`), loads as before; and any other load deletes it, a trailer previewing
+        // on the page included. The engine ignores it for live, a straight read and the software player. Not
+        // for a trailer, which nobody resumes.
+        options.retainsSessionCacheAfterStop = !live && !request.isTrailer
         openedHeld = options.heldSourceConnection
         // ASS and SSA cues come as their event lines, for libass (`SubtitleOverlay`); other formats are unaffected.
         options.preserveASSMarkup = true
