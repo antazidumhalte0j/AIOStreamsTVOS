@@ -103,7 +103,7 @@ final class AetherPlayer {
     /// within its disk budget (a quarter of the free space, at most 2 GB).
     private static let liveRewindSeconds: Double = 1800
     /// A window shorter than this isn't offered to the page: just tuned in, there's nothing to seek in.
-    private static let liveRangeLeast = 30
+    private static let liveRangeLeast = 15
     /**
      * The live channel is loading, or playing, again on AVPlayer (`LoadOptions.nativeRemoteHLS`) because the
      * engine's live-ingest reader identified none of its audio (`loaded`), so it isn't again. Seen on an IPTV
