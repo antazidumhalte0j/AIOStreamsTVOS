@@ -377,7 +377,7 @@ the bridge script adds the button to the page's controls, in the look of the pag
 ### Top Shelf
 
 With the app in the top row of the home screen, the Top Shelf shows **Continue Watching** and
-**Next Up** from your Jellyfin server. The page already builds this list for Android TV's Watch Next
+**Next Up** from your Jellyfin server, by default. The page already builds this list for Android TV's Watch Next
 row (the home page's resume points and next episodes, 10 at most) and sends it as a `watch-next`
 message whenever it changes, and an empty one on sign-out. The app saves it in an App Group
 container it shares with its Top Shelf extension (`TopShelf/`), and tells tvOS to ask the extension
@@ -387,12 +387,19 @@ again.
   list as one **Continue Watching** row, in the home page's order, as the home page does. The page
   says so with the list (`merged` on `watch-next`, `patches/web/0074-tvos-top-shelf-merges-next-up.patch`)
   and sends it again when the setting changes.
+- **Top Shelf**, in a Home screen card of its own after the Home card in the settings, a setting
+  of the Apple TV app's own for this Apple TV, picks how it shows them: as **Thumbnails**, each title's landscape picture (the
+  default), as **Posters**, each movie's or show's poster (an episode shows its show's), or Off, which
+  leaves the Top Shelf image. The page sends the choice with the list (`shelf` on `watch-next`, and
+  each title's `poster`, `patches/web/0104-tvos-top-shelf-setting.patch`).
 - Selecting a title opens its page in the app (`aiostreams://item/…`); Play plays it, from where it
   stopped (`aiostreams://play/…`).
 - The list is as of the app's last run: the page asks the server again a couple of seconds after
   the app leaves the screen, and the app stays awake that long.
 - With nothing to show, or no list from the app where the extension can read it (the app not yet
-  opened, or no App Group in common), tvOS shows the Top Shelf image instead.
+  opened, or no App Group in common), tvOS shows the Top Shelf image instead. Each time the extension
+  reads a list it keeps a copy in its own container, which a re-sign that renames the App Groups
+  leaves alone, and shows that copy until the app saves a new list (as after an update).
 - The App Group is `group.io.github.aiostreams.tvos`. The CI build ad-hoc signs the app and the
   extension with it, so a sideloading tool can carry it over when it re-signs. Some tools swap it
   for generic groups (`group.<hash>.1` to `.5`) in no set order, so the app writes the list to every
@@ -484,8 +491,9 @@ Back behaviour and the bundled-player path. It also means:
   player, with FFmpeg, dav1d, libdovi, LibTrueHD, libzvbi, libass and VideoToolbox, rather than mpv
   (`patches/web/0010-tvos-about-names-its-engine.patch`).
 - The settings the app adds or words its own way (the About lines above, Object audio and its
-  Speakers, the Smaller subtitle size, Apply to styled subtitles too's help, Anime upscaling's help,
-  Upscale other video, Dolby Vision profile 7 FEL, HDR10 tone mapping) are in the languages the web
+  Speakers, the Smaller subtitle size, Apply to styled subtitles too's help,
+  Anime upscaling's help, Upscale other video, Upscale 1080p video, Upscale live channels, Dolby Vision profile 7 FEL, HDR10
+  tone mapping) are in the languages the web
   app has catalogs for, from the app's own catalog (`src/lib/hosts/shell/tvos-text.ts`,
   `patches/web/0075-tvos-own-settings-text-translated.patch`) rather than Weblate's, so upstream's
   catalog changes never conflict with it. A language without a line there falls back to British
@@ -524,7 +532,22 @@ Back behaviour and the bundled-player path. It also means:
   setting's help says so in place of the official app's description of its shaders
   (`patches/web/0032-tvos-upscaling-help.patch`). **Upscale other video**, a setting of the Apple
   TV app's own under it (off by default), does the same for everything that isn't anime; trailers
-  are never upscaled (`patches/web/0033-tvos-upscale-other-video.patch`).
+  are never upscaled (`patches/web/0033-tvos-upscale-other-video.patch`). **Upscale 1080p video**,
+  another of the app's own under that (off by default, `patches/web/0107-tvos-1080p-and-live-upscaling.patch`),
+  takes SDR 1080p (anything above 720p up to 1920x1080, cropped rips included) to a 4K display with
+  Lanczos-3, which AetherEngine measured at VMAF 94.0 against 85.5 for the Apple TV's own bilinear
+  scaling (`upscalesFullHDVideo`). It moves those videos onto the engine's
+  software player, like the stage below 1080p: E-AC-3 Atmos plays as its bed there and there's no
+  picture in picture, which is why it's a setting of its own. HDR, Dolby Vision, a display no larger
+  than the video, AirPlay, live channels and trailers play as before. With Anime upscaling on too, an
+  anime title keeps line art up to 1080p. Switching it during a video reloads the video where it is.
+  **Upscale live channels**, the last of the three (off by default, same patch), gives a live channel
+  both stages, super resolution below 1080p and Lanczos-3 at 1080p (1080i included, deinterlaced on
+  that player first), whatever the other switches say. The channel then plays on the software player
+  with its own DVR for rewinding, no picture in picture and E-AC-3 Atmos as its bed, and its first
+  seconds pass through while the super resolution model loads (about 4 s cold). A channel the app plays
+  on AVPlayer itself, or one with its audio in a stream of its own, keeps its route. It's read as a
+  channel loads, so a change takes effect from the next channel tuned to.
 - The player's Chapters list keeps each chapter's picture as a data URL rather than a blob URL,
   which tvOS's WebKit draws as a broken picture (`patches/web/0031-tvos-chapter-pictures-as-data-urls.patch`).
 - With Autoplay next episode on, once the countdown to the next episode (or the playlist's next
@@ -661,9 +684,9 @@ xcodegen generate               # writes AIOStreamsTV.xcodeproj from project.yml
 open AIOStreamsTV.xcodeproj     # Xcode fetches AetherEngine and its FFmpeg build through SwiftPM
 ```
 
-The engine is pinned to one commit in `Packages/AetherHost/Package.swift`: upstream AetherEngine 7.74.0
+The engine is pinned to one commit in `Packages/AetherHost/Package.swift`: upstream AetherEngine 7.77.0
 plus the app's fork's own commits ([mickey2266/AetherEngine](https://github.com/mickey2266/AetherEngine),
-branch `aiostreams-7.74.0`, each described there):
+branch `aiostreams-7.77.0`, each described there):
 - the engine's software player, which plays interlaced H.264 among others, labels its 7.1 as
   CoreAudio's WAVE_7_1, so the side and rear surrounds play from their own speakers instead of each
   other's;

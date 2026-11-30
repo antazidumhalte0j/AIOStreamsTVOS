@@ -82,6 +82,29 @@ final class AetherPlayer {
      */
     private var reloadedSequentially = false
     /**
+     * Catch-up read straight through from an Xtream archive (`Timeshift`), which seeks by asking for the
+     * programme again from a later minute: the minutes into it the address now playing starts at. Every
+     * position and length the page hears is moved by them, so its seek bar runs over the whole programme.
+     */
+    private var timeshiftMinutes = 0
+    private var timeshiftOffset: Double { Double(timeshiftMinutes) * 60 }
+    /// Where in a catch-up programme the address now playing starts, in seconds, for the seek bar's pictures
+    /// (`Thumbnails`), which the engine's own seconds run from. 0 for anything else.
+    var catchUpOffsetSeconds: Double { timeshiftOffset }
+    /// Where in that address the seek that asked for it lands, once the read holds it (`land(within:)`).
+    private var landWithin: Double?
+    /// A seek the engine was asked for on such a source, which a refusal asks the archive again for (`seekEvent`).
+    private var timeshiftSeek: Double?
+    /// The last position the page was told, in its measure, which a reload read straight through resumes from.
+    private var shownSeconds: Double = 0
+    /// A live channel's rewind window, in whole seconds, as the page was last told (`liveRangeChanged`).
+    private var lastLiveRange: (start: Int, end: Int)?
+    /// How far behind its edge a live channel keeps, to rewind into: the engine's suggested half hour,
+    /// within its disk budget (a quarter of the free space, at most 2 GB).
+    private static let liveRewindSeconds: Double = 1800
+    /// A window shorter than this isn't offered to the page: just tuned in, there's nothing to seek in.
+    private static let liveRangeLeast = 15
+    /**
      * The live channel is loading, or playing, again on AVPlayer (`LoadOptions.nativeRemoteHLS`) because the
      * engine's live-ingest reader identified none of its audio (`loaded`), so it isn't again. Seen on an IPTV
      * channel with two AC-3 tracks: "Could not find codec parameters ... unspecified sample rate" with the
@@ -146,6 +169,11 @@ final class AetherPlayer {
         // The app plays no other sound, so the session goes when playback does; otherwise a
         // receiver can keep repeating the last Atmos frame after the player is gone.
         engine.deactivatesAudioSessionOnStop = true
+        // A video paused on the way to the Home screen (the app pauses it as it loses focus) keeps its session
+        // through the background, so coming back doesn't open it again (`becameActive`). It doesn't play in the
+        // background. Where tvOS took the decoder all the same, the engine says so (`needsForegroundVideoRestore`)
+        // and the video is opened again as before.
+        engine.retainsVideoPipelineWhenBackgrounded = true
         engine.bind(view: view)
         subtitles.videoRect = { [weak self] in self?.videoRect() ?? .zero }
         subtitles.videoSize = { [weak self] in
@@ -211,17 +239,36 @@ final class AetherPlayer {
     /// `asLive`: loaded again as live after AVPlayer gave up on it as a finished video (`failed`).
     /// `onAVPlayer`: a live channel loaded again on AVPlayer, its audio unidentified on the engine's reader (`loaded`).
     /// `sequential`: loaded again read straight through, its origin fabricating byte ranges (`failed`).
-    private func start(_ request: LoadRequest, asLive: Bool = false, onAVPlayer: Bool = false, sequential: Bool = false) {
-        guard let url = URL(string: request.url) else { return }
+    /// `at`: such a catch-up from an Xtream archive, from that many seconds into the programme: its address
+    /// from the minute they fall in, landing on them once the read holds them (`seek`, `failed`).
+    private func start(_ request: LoadRequest, asLive: Bool = false, onAVPlayer: Bool = false, sequential: Bool = false,
+                       at seconds: Double? = nil) {
+        let shift = seconds.flatMap { at in Timeshift(request.url).map { (archive: $0, minute: Int(at / 60)) } }
+        guard let url = URL(string: shift.map { $0.archive.address(from: $0.minute) } ?? request.url) else { return }
         // Each retry keeps the other's mark, so the two can't take turns on the same file.
         reloadedAsLive = asLive || (sequential && reloadedAsLive)
         liveOnAVPlayer = onAVPlayer
         reloadedSequentially = sequential || (asLive && reloadedSequentially)
+        // As `Timeshift.address(from:)` keeps it: at least the programme's last minute.
+        timeshiftMinutes = shift.map { min($0.minute, $0.archive.minutes - 1) } ?? 0
+        timeshiftSeek = nil
+        landWithin = shift != nil ? seconds.map { $0 - timeshiftOffset }.flatMap { $0 > 1 ? $0 : nil } : nil
+        shownSeconds = shift != nil ? (seconds ?? 0) : request.startMs / 1000
+        if let shift {
+            EngineLogBook.note("[player] catch-up: its archive asked for from minute \(timeshiftMinutes) of \(shift.archive.minutes)")
+        }
         if current != nil, !ended {
             keepLastVideo(ending: onAVPlayer ? "loaded again on AVPlayer for its sound"
-                : asLive ? "loaded again as live" : "another video took its place")
-            // The same channel goes on: the page isn't told it stopped.
-            if !onAVPlayer { listener?.playerEnded(reason: "stop", error: nil, cause: nil, status: nil) }
+                : asLive ? "loaded again as live"
+                : shift != nil ? "loaded again from a later minute of its archive, for a seek"
+                : "another video took its place")
+            // The same channel goes on, or the same programme for a seek: the page isn't told it stopped.
+            if !onAVPlayer && shift == nil { listener?.playerEnded(reason: "stop", error: nil, cause: nil, status: nil) }
+        }
+        // The page's seek bar runs over this channel's window, which goes with it.
+        if lastLiveRange != nil {
+            lastLiveRange = nil
+            listener?.playerState(["liveRange": NSNull()])
         }
         // The page names the new video once it starts (`now-playing`).
         if !asLive && !onAVPlayer && !sequential { title = nil }
@@ -252,7 +299,7 @@ final class AetherPlayer {
         // with `stop()` already gone, which reports nothing, and a file that picks none never changes it
         // again: the page kept the last channel's track as the one showing, its menu ticked it with nothing
         // on screen, and it never sent a pick it took as made. A pick for this file follows from the engine.
-        listener?.playerState(["idle": false, "buffering": true, "positionMs": request.startMs, "subtitle": NSNull()])
+        listener?.playerState(["idle": false, "buffering": true, "positionMs": shownSeconds * 1000, "subtitle": NSNull()])
         // With the primer, the video loads paused and starts once the link is wide (`holdForLink`).
         holdingForLink = primes
         loading?.cancel()
@@ -333,6 +380,9 @@ final class AetherPlayer {
         options.isLive = live
         // Loaded again for its sound (`liveOnAVPlayer`): AVPlayer reads the live playlist itself.
         if live && liveOnAVPlayer { options.nativeRemoteHLS = true }
+        // The last half hour of a live channel, from when it was tuned in, kept to rewind and fast forward in
+        // (`liveRangeChanged`). On AVPlayer's own reading of a playlist the playlist's window is what there is.
+        if live { options.dvrWindowSeconds = Self.liveRewindSeconds }
         // A trailer AVPlayer can open plays on AVPlayer from its own address, as another player would:
         // remuxed by the engine, a trailer's closed captions (CEA-608 in the video, or a caption track)
         // never reached AVPlayer, as the engine's playlist declares none, and the stream showed no track.
@@ -386,16 +436,34 @@ final class AetherPlayer {
         // The page's Anime upscaling for anime, and its Upscale other video (patches/web/0033) for the rest:
         // the engine's super resolution (#846) for SDR video below 1080p, which then plays on its software
         // player. Not the official app's anime shaders, and only on tvOS 26 and later (MetalFX from 27.1);
-        // HDR, Dolby Vision, a source as large as the display, AirPlay and live keep their route, and the
-        // engine logs one `[Upscale]` line why. A trailer plays as it is: it's short, mostly full size, and
-        // a muted preview in a card.
-        options.upscalesLowResolutionVideo = settings.upscaling && !live && !request.isTrailer
+        // HDR, Dolby Vision, a source as large as the display and AirPlay keep their route, and the engine
+        // logs one `[Upscale]` line why. A trailer plays as it is: it's short, mostly full size, and a muted
+        // preview in a card. A live channel goes by the page's Upscale live channels instead (below).
+        // The page's Upscale live channels (patches/web/0107), off by default: a live channel gets both stages, this
+        // one and Lanczos-3 at 1080p (1080i included, deinterlaced on that player first), whatever the other
+        // switches say. It plays on the engine's software player then, with the software live DVR for rewinding,
+        // and the first seconds after tuning in pass through while the super resolution model loads (about 4 s
+        // cold). Not a channel played on AVPlayer itself (`liveOnAVPlayer`), which no stage reaches, nor one
+        // with its audio in a stream of its own, which the engine leaves on its route. Read at each load, so a
+        // change takes effect from the next channel tuned to (`applyUpscaling` is VOD only).
+        let upscalesLive = live && !liveOnAVPlayer && settings.upscalingLive
+        options.upscalesLowResolutionVideo = (live ? upscalesLive : settings.upscaling) && !request.isTrailer
         // Anime plays through the engine's line-art scaler (Anime4K mode A, small, since engine 7.63): it
         // also takes 1080p and 10-bit SDR, which the automatic route can't. Anything else keeps the
-        // automatic route. It is for drawn content only, so it follows the page's anime test.
-        options.upscaleScaler = settings.upscalingAnime ? .lineArt : .automatic
+        // automatic route. It is for drawn content only, so it follows the page's anime test; a live
+        // channel is never taken for anime.
+        options.upscaleScaler = !live && settings.upscalingAnime ? .lineArt : .automatic
+        // The page's Upscale 1080p video (patches/web/0107), off by default: SDR 1080p (anything above 720p up to
+        // 1920x1080, cropped rips included) to a 4K display with Lanczos-3, which the engine measured at VMAF 94.0
+        // against 85.5 for the Apple TV's own bilinear scaling. It moves the video onto the engine's software
+        // player, as the stage below 1080p does: E-AC-3 Atmos plays as its bed there and the app has no picture in
+        // picture for that player, which is why it's a setting of its own, 1080p being most of a library. HDR, Dolby
+        // Vision, a display no larger than the video and AirPlay keep their route. With the stage below 1080p on
+        // too, the engine picks by size: an anime title keeps line art up to 1080p, the rest above 720p gets Lanczos.
+        options.upscalesFullHDVideo = (live ? upscalesLive : settings.upscalingFullHD) && !request.isTrailer
         loadedUpscaling = options.upscalesLowResolutionVideo
-        loadedLineArt = settings.upscalingAnime
+        loadedLineArt = !live && settings.upscalingAnime
+        loadedFullHD = options.upscalesFullHDVideo
         if !settings.hardwareDecoding { options.preferredDecodePath = .software }
         // Dolby Vision plays as its HDR10 / HLG base layer, HDR10+ metadata included, on a TV without Dolby
         // Vision always and on a Dolby Vision TV when the page's Dolby Vision switch is off: no Profile 7 ->
@@ -445,12 +513,25 @@ final class AetherPlayer {
         // against 2.2 s over a 6 Mbit/s origin, with fewer early rebuffers. It is off by default in the
         // engine, and ignored for live, `nativeRemoteHLS` and the software player.
         options.progressiveSegmentDelivery = !live
+        // A video stopped (back to its page) keeps its segments on disk, and a Resume of the same file plays
+        // from them, fetching only what's missing (AE#1095): the engine measured the clock moving 0.7 s after
+        // the reopen against 3.7 s. One kept video per process, in the disk budget it had while playing. Only
+        // the same address with the same options takes it, so a link made afresh for each play, or a pause
+        // before leaving (`autoplay`), loads as before; and any other load deletes it, a trailer previewing
+        // on the page included. The engine ignores it for live, a straight read and the software player. Not
+        // for a trailer, which nobody resumes.
+        options.retainsSessionCacheAfterStop = !live && !request.isTrailer
         openedHeld = options.heldSourceConnection
         // ASS and SSA cues come as their event lines, for libass (`SubtitleOverlay`); other formats are unaffected.
         options.preserveASSMarkup = true
         // A text subtitle rendition AVPlayer can show itself, for the picture-in-picture window, where the
         // app's overlay can't go. Selected only while the window shows (`setPictureInPicture`).
         options.prepareNativeSubtitles = true
+        // A picture that stops moving on AVPlayer while the clock runs on (SDR, the engine's own segments): the
+        // engine repairs it at the position it's at, a bounded number of times, re-armed only by healthy
+        // pictures. Not in picture in picture, while paused, seeking or buffering, nor on AirPlay; it needs
+        // `pictureInPictureActive` set from the window's start to its end or failure (`setPictureInPicture`).
+        options.nativeVideoFrameRecovery = true
         return options
     }
 
@@ -493,14 +574,19 @@ final class AetherPlayer {
         if speed != 1 { engine.setRate(Float(speed)) }
         applyVolume()
         // The fonts the file carries for its ASS subtitles, before a track is picked; libass needs them for the
-        // signs and typesetting. Read once the file has opened, so a track picked during the load starts over.
+        // signs and typesetting. Those read at open are here now, so a track picked during the load starts
+        // over; any the engine reads later come through `$fontAttachments` (`watch`).
         subtitles.setFonts(engine.fontAttachments)
         pickSubtitle(request)
         reportTracks()
         reportChapters()
         applySkipLandings()
-        if engine.duration > 0 { listener?.playerState(["durationMs": engine.duration * 1000]) }
+        if engine.duration > 0 { listener?.playerState(["durationMs": shownDurationMs(engine.duration)]) }
         listener?.playerEvent("loaded")
+        if let within = landWithin {
+            landWithin = nil
+            land(within: within)
+        }
         if holdingForLink { holdForLink() }
         if engine.isLive { nudgeFrozenLiveStart() }
         // Settings that arrived while the load ran, after it had read them.
@@ -655,7 +741,9 @@ final class AetherPlayer {
            !request.live, !request.isTrailer, !engine.isLive {
             EngineLogBook.note("[player] the origin answers byte ranges with other bytes: loading again read straight through"
                 + "\(request.durationMs == nil ? ", with no length from the page" : "")")
-            start(request, sequential: true)
+            // An Xtream archive picks up where it was, or where the page asked it to start, from that minute.
+            let resume = max(shownSeconds, request.startMs / 1000)
+            start(request, sequential: true, at: Timeshift(request.url) != nil && resume >= 60 ? resume : nil)
             return
         }
         var status: Int?
@@ -1027,11 +1115,94 @@ final class AetherPlayer {
     }
 
     func seek(_ positionMs: Double) {
-        guard current != nil else { return }
+        guard let request = current else { return }
         let seconds = max(0, positionMs / 1000)
         seekBegan = ProcessInfo.processInfo.systemUptime
         seekTarget = seconds
+        landing += 1
+        // Catch-up from an Xtream archive read straight through: the engine seeks inside what the read holds,
+        // and refuses the rest (`seekEvent`), which, as anything before where its address starts, the archive
+        // is asked for again from.
+        if !ended, !engine.isLive, engine.isSequentialOrigin || reloadedSequentially, Timeshift(request.url) != nil {
+            let within = seconds - timeshiftOffset
+            guard within >= 0 else { return start(request, sequential: true, at: seconds) }
+            timeshiftSeek = seconds
+            Task { [weak self] in await self?.engine.seek(to: within) }
+            return
+        }
+        // A live channel's seek lands inside its rewind window, which the engine keeps it to.
         Task { [weak self] in await self?.engine.seek(to: seconds) }
+    }
+
+    /// The page's Go live inside a live channel's rewind window: back to its edge, without opening it again.
+    func goLive() {
+        guard current != nil, !ended, engine.isLive else { return }
+        Task { [weak self] in await self?.engine.seekToLiveEdge() }
+    }
+
+    /// The engine's word on a seek: one a catch-up's read doesn't hold asks its archive for that minute.
+    private func seekEvent(_ event: SeekEvent) {
+        guard let wanted = timeshiftSeek else { return }
+        switch event.outcome {
+        case .rejected(.sourceNotSeekable):
+            timeshiftSeek = nil
+            guard let request = current, !ended else { return }
+            EngineLogBook.note(String(format: "[player] catch-up: %.0f s isn't in what the read holds", wanted))
+            start(request, sequential: true, at: wanted)
+        case .landed, .stalled, .superseded, .rejected:
+            timeshiftSeek = nil
+        case .began:
+            break
+        }
+    }
+
+    /// A catch-up asked for again from the minute a seek fell in: on to the second asked for once the read
+    /// holds it, which a straight read reaches at the link's speed. Given up after `landWait`.
+    private func land(within seconds: Double) {
+        landing += 1
+        let generation = self.generation, token = self.landing
+        Task { [weak self] in
+            let until = ProcessInfo.processInfo.systemUptime + Self.landWait
+            while ProcessInfo.processInfo.systemUptime < until {
+                guard let self, generation == self.generation, token == self.landing, !self.ended else { return }
+                if self.engine.clock.bufferedPosition >= seconds + 1 { break }
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+            guard let self, generation == self.generation, token == self.landing, !self.ended else { return }
+            await self.engine.seek(to: seconds)
+        }
+    }
+
+    private static let landWait: TimeInterval = 15
+    /// The landing under way, which a newer seek of the page's drops.
+    private var landing = 0
+
+    /// The length the page is told: a catch-up's whole programme, wherever its address now starts.
+    private func shownDurationMs(_ duration: Double) -> Double {
+        guard timeshiftMinutes > 0 else { return duration * 1000 }
+        return current?.durationMs ?? (duration + timeshiftOffset) * 1000
+    }
+
+    /**
+     * A live channel's rewind window, for the page's seek bar over it (patches/web/0103), in whole seconds
+     * on the position's axis. Sent as it changes; none while it's shorter than `liveRangeLeast`, which is
+     * also when AVPlayer reads a playlist with no window of its own.
+     */
+    private func liveRangeChanged(_ range: ClosedRange<Double>?) {
+        guard current != nil, !ended, engine.isLive else { return }
+        let next = range.flatMap { r -> (start: Int, end: Int)? in
+            guard r.lowerBound.isFinite, r.upperBound.isFinite else { return nil }
+            let start = Int(r.lowerBound.rounded(.up)), end = Int(r.upperBound.rounded(.down))
+            return end - start >= Self.liveRangeLeast ? (start, end) : nil
+        }
+        guard next?.start != lastLiveRange?.start || next?.end != lastLiveRange?.end else { return }
+        let had = lastLiveRange != nil
+        lastLiveRange = next
+        if let next {
+            listener?.playerState(["liveRange": ["startMs": Double(next.start) * 1000, "endMs": Double(next.end) * 1000]])
+        } else if had {
+            listener?.playerState(["liveRange": NSNull()])
+        }
     }
 
     /// From the server, or a file the user added, shown in place of track `replace`.
@@ -1082,28 +1253,34 @@ final class AetherPlayer {
     private var loadedUpscaling = false
     /// And whether it asked for the line-art scaler (`upscaleScaler`).
     private var loadedLineArt = false
+    /// And for `upscalesFullHDVideo`, the page's Upscale 1080p video.
+    private var loadedFullHD = false
 
     /**
-     * The page's upscaling changed for what plays (its shortcut, Anime upscaling or Upscale other video,
-     * or settings that came after the load had read them): the engine rebuilds the session at the playhead
-     * with it, as a change of route needs. A refusal (a session it can't rebuild in place) leaves the video
-     * as it plays.
+     * The page's upscaling changed for what plays (its shortcut, Anime upscaling, Upscale other video or
+     * Upscale 1080p video, or settings that came after the load had read them): the engine rebuilds the
+     * session at the playhead with it, as a change of route needs. A refusal (a session it can't rebuild in
+     * place) leaves the video as it plays.
      */
     private func applyUpscaling() {
         guard let request = current, !ended, !engine.isLive, !request.isTrailer else { return }
         let wanted = settings.upscaling
         let lineArt = settings.upscalingAnime
-        guard wanted != loadedUpscaling || (wanted && lineArt != loadedLineArt) else { return }
+        let fullHD = settings.upscalingFullHD
+        guard wanted != loadedUpscaling || (wanted && lineArt != loadedLineArt) || fullHD != loadedFullHD else { return }
         loadedUpscaling = wanted
         loadedLineArt = lineArt
+        loadedFullHD = fullHD
         let generation = generation
         let name = URL(string: request.url).map(Self.shortened) ?? "the video"
-        EngineLogBook.note("[player] upscaling \(wanted ? (lineArt ? "on, line art" : "on") : "off") for \(name)")
+        EngineLogBook.note("[player] upscaling \(wanted ? (lineArt ? "on, line art" : "on") : "off"), "
+            + "1080p \(fullHD ? "on" : "off") for \(name)")
         Task { [weak self] in
             do {
                 try await self?.engine.reloadAtCurrentPosition {
                     $0.upscalesLowResolutionVideo = wanted
                     $0.upscaleScaler = lineArt ? .lineArt : .automatic
+                    $0.upscalesFullHDVideo = fullHD
                 }
                 guard let self, generation == self.generation else { return }
                 if self.paused { self.engine.pause() } else { self.engine.play() }
@@ -1355,17 +1532,31 @@ final class AetherPlayer {
             .removeDuplicates()
             .sink { [weak self] duration in
                 guard let self, self.current != nil, !self.ended, duration > 0 else { return }
-                self.listener?.playerState(["durationMs": duration * 1000])
+                self.listener?.playerState(["durationMs": self.shownDurationMs(duration)])
             }
             .store(in: &watching)
         engine.clock.$currentTime
             .sink { [weak self] seconds in self?.positionChanged(seconds) }
+            .store(in: &watching)
+        engine.clock.$seekableLiveRange
+            .sink { [weak self] range in self?.liveRangeChanged(range) }
+            .store(in: &watching)
+        engine.seekEvents
+            .sink { [weak self] event in self?.seekEvent(event) }
             .store(in: &watching)
         engine.clock.$sourceTime
             .sink { [weak self] seconds in self?.subtitles.setTime(seconds) }
             .store(in: &watching)
         engine.$subtitleCues
             .sink { [weak self] cues in self?.subtitles.setCues(cues) }
+            .store(in: &watching)
+        // The file's attached fonts, for libass. Since engine 7.75 (AE#1129) a Matroska file's are read once
+        // its first frame is up rather than at open, so they can come after the load; a new set starts the
+        // ASS track over with them (`SubtitleOverlay.setFonts`). On a held source connection, the default
+        // here, the engine still reads them at open.
+        engine.$fontAttachments
+            .removeDuplicates()
+            .sink { [weak self] fonts in self?.subtitles.setFonts(fonts) }
             .store(in: &watching)
         // Whether the track's cues are ASS event lines, and the header libass styles them with: an
         // embedded track's from the container, a file's from its own decode.
@@ -1520,11 +1711,15 @@ final class AetherPlayer {
 
     private func positionChanged(_ seconds: Double) {
         guard current != nil, !ended, engine.state != .loading else { return }
-        var state: Message = ["positionMs": seconds * 1000]
+        // A catch-up's archive from a later minute plays from its own zero.
+        let offset = timeshiftOffset
+        shownSeconds = seconds + offset
+        var state: Message = ["positionMs": shownSeconds * 1000]
         let ahead = engine.clock.bufferedPosition
         if ahead != lastBuffered {
             lastBuffered = ahead
-            state["buffered"] = ahead > seconds ? [["startMs": seconds * 1000, "endMs": ahead * 1000]] : []
+            state["buffered"] = ahead > seconds
+                ? [["startMs": shownSeconds * 1000, "endMs": (ahead + offset) * 1000]] : []
         }
         listener?.playerState(state)
     }
@@ -1877,10 +2072,11 @@ final class AetherPlayer {
     // MARK: Background
 
     /**
-     * tvOS gives the decoder back when the app leaves the screen, so the
-     * engine lets the video go then (it would otherwise wedge tvOS's media
-     * server across a long suspension), and it's opened again here, paused
-     * where it was, as the app paused it on leaving.
+     * tvOS gives the decoder back when the app leaves the screen. A video the app paused on leaving keeps
+     * its session (`retainsVideoPipelineWhenBackgrounded`) and comes back as it was; one the engine let go
+     * all the same (`needsForegroundVideoRestore`) is opened again here, paused where it was. Without the
+     * retention the engine let every video go, as it could otherwise wedge tvOS's media server across a
+     * long suspension.
      */
     private func enteredBackground() {
         leftWithFile = current != nil && !ended
@@ -1902,6 +2098,13 @@ final class AetherPlayer {
             guard let self, generation == self.generation else { return }
             // The link has likely gone back to stereo while the app was away.
             if self.primes { AudioOutput.startPrimer() }
+            // The paused session came through the background whole: nothing to open again.
+            if !self.engine.needsForegroundVideoRestore {
+                EngineLogBook.note("[player] back from the background: the paused video kept its session")
+                if !self.paused { self.engine.play() }
+                self.settleAudio(after: 3)
+                return
+            }
             do {
                 // It keeps the options and the transport, so a paused video comes back paused.
                 try await self.engine.reloadAtCurrentPosition()
@@ -2026,10 +2229,18 @@ final class AetherPlayer {
      */
     private var upscalingSummary: String? {
         guard let upscale = engine.activeUpscale else {
-            return loadedUpscaling ? "not used for this video (the engine's [Upscale] line says why)" : nil
+            return loadedUpscaling || loadedFullHD
+                ? "not used for this video (the engine's [Upscale] line says why)" : nil
         }
         let from = "\(Int(upscale.sourceSize.width))x\(Int(upscale.sourceSize.height))"
         let to = "\(Int(upscale.targetSize.width))x\(Int(upscale.targetSize.height))"
+        if upscale.scaler == .lanczos {
+            // The page's Upscale 1080p video: one pass along the rows and one down the columns, six taps each.
+            // Nothing sits below it, so a stage that overruns its frame budget switches off.
+            var line = "\(from) to \(to): Lanczos-3"
+            if let reason = upscale.disabledReason { line = "off (\(reason)), was \(line)" }
+            return line
+        }
         if upscale.scaler == .lineArt {
             // Anime4K's own networks, 2x, then a resample to the target where 2x doesn't land on it. When
             // it overruns the frame budget the engine drops its restore pass first, then falls back to

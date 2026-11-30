@@ -138,6 +138,14 @@ struct PlayerSettings: Equatable {
     /// The page's HDR10 tone mapping (patches/web/0072): the display peak in nits an HDR10 video brighter
     /// than it is mapped down to, 0 for off (`AetherPlayer.options`).
     var hdrToneMapNits = 0.0
+    /// The page's Upscale 1080p video (patches/web/0107), off by default: SDR 1080p video upscaled to a 4K
+    /// display with Lanczos-3 on the engine's software player (`upscalesFullHDVideo`). Not live channels,
+    /// which have a switch of their own (`upscalingLive`).
+    var upscalingFullHD = false
+    /// The page's Upscale live channels (patches/web/0107), off by default: a live channel gets both upscaling
+    /// stages, super resolution below 1080p and Lanczos-3 at 1080p, whatever the other upscaling switches say,
+    /// from the next channel tuned to (`AetherPlayer.options`).
+    var upscalingLive = false
 }
 
 enum PlayerProtocol {
@@ -230,6 +238,8 @@ enum PlayerProtocol {
         // Only the page's own choices; anything else is off.
         let toneMapNits = message.number("hdrToneMapNits") ?? 0
         settings.hdrToneMapNits = hdrToneMapPeaks.contains(toneMapNits) ? toneMapNits : 0
+        settings.upscalingFullHD = message.flag("upscalingFullHD") == true
+        settings.upscalingLive = message.flag("upscalingLive") == true
         // The page still sends its Cache size (`cacheMb`); the player always buffers as Automatic.
         return settings
     }

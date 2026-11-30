@@ -10,6 +10,8 @@ import QuartzCore
  * position, the newest ask wins, the picture in `showingMs` isn't sent again,
  * and each picture is a JPEG the page loads from `/thumbnail/<file>-<ms>.jpg`.
  *
+ * Where the player already holds the position, the engine makes the picture
+ * from that (`scrubThumbnail`), asking the source for nothing. Elsewhere
  * AetherEngine's FrameExtractor makes them: a decoder of its own on the file,
  * which seeks to the keyframe at or before a position, tone maps HDR and
  * Dolby Vision to SDR, and backs off while the playing video is short of data.
@@ -20,10 +22,23 @@ import QuartzCore
 final class Thumbnails {
     private let send: (Message) -> Void
     private let engine: AetherEngine
+    /// Where in a catch-up programme the address now playing starts, in seconds (`AetherPlayer.catchUpOffsetSeconds`).
+    private let catchUpOffset: () -> Double
 
     private var url: String?
     private var file = 0
     private var extractor: FrameExtractor?
+    /**
+     * An Xtream catch-up archive (`Timeshift`), which addresses time rather than bytes: it answers a byte
+     * range with the programme from its start, so the extractor's seeks all landed there and every picture
+     * was the programme's first. Its pictures come first from what the player already holds of it
+     * (`scrubThumbnail`), which needs no connection of its own: what has played and is buffered since the
+     * last seek. Elsewhere, a minute at a time, each from the archive asked for from that minute, as the
+     * player seeks it (`AetherPlayer.seek`): a connection of its own for each, which a panel allowing one
+     * connection may refuse.
+     */
+    private var archive: Timeshift?
+    private var headers: [String: String] = [:]
     /// The newest ask not yet answered, in rounded milliseconds, and the picture showing then.
     private var wanted: (ms: Int64, showing: Int64?)?
     private var working = false
@@ -38,8 +53,9 @@ final class Thumbnails {
     private var retry: DispatchWorkItem?
     private var idle: DispatchWorkItem?
 
-    init(engine: AetherEngine, send: @escaping (Message) -> Void) {
+    init(engine: AetherEngine, catchUpOffset: @escaping () -> Double, send: @escaping (Message) -> Void) {
         self.engine = engine
+        self.catchUpOffset = catchUpOffset
         self.send = send
     }
 
@@ -49,16 +65,26 @@ final class Thumbnails {
             close()
             guard let address = URL(string: url) else { return }
             self.url = url
+            self.headers = headers
             file += 1
-            extractor = engine.makeFrameExtractor(url: address, httpHeaders: headers)
+            archive = engine.isLive ? nil : Timeshift(url)
+            // A live channel's pictures come from what the engine keeps of its rewind window
+            // (`liveScrubThumbnail`): a second connection could take the provider's only one from the player.
+            // An archive opens one for each minute asked for (`pump`).
+            if !engine.isLive, archive == nil {
+                extractor = engine.makeFrameExtractor(url: address, httpHeaders: headers)
+            }
         }
         stayOpen()
-        guard let extractor else { return }
+        guard extractor != nil || engine.isLive || archive != nil else { return }
         guard let positionMs else {
-            Task { await extractor.prewarm() }
+            if let extractor { Task { await extractor.prewarm() } }
             return
         }
-        let ms = Int64(max(0, positionMs) / 1000) * 1000
+        // By the second, as other files; an archive's within its length. Where only its minute's picture
+        // can be had, that is the answer (`pump`).
+        var ms = Int64(max(0, positionMs) / 1000) * 1000
+        if let archive { ms = min(ms, Int64(archive.minutes * 60 - 1) * 1000) }
         let showing = showingMs.map { Int64($0.rounded()) }
         if ThumbnailStore.has(path(ms)) {
             wanted = nil
@@ -80,6 +106,8 @@ final class Thumbnails {
         retry = nil
         if let extractor { Task { await extractor.shutdown() } }
         extractor = nil
+        archive = nil
+        headers = [:]
         url = nil
         wanted = nil
         failed = []
@@ -90,22 +118,61 @@ final class Thumbnails {
     }
 
     private func pump() {
-        guard !working, let ask = wanted, let extractor else { return }
+        guard !working, let ask = wanted, extractor != nil || engine.isLive || archive != nil else { return }
         wanted = nil
         working = true
         let file = file
+        let extractor = extractor, engine = engine
+        let archive = archive
+        // The programme's seconds the address now playing starts at, which the engine's own run from.
+        let offset = archive != nil ? catchUpOffset() : 0
+        let headers = headers
         Task { [weak self] in
-            let picture = await extractor.thumbnail(at: Double(ask.ms) / 1000, maxWidth: Self.width)
+            let seconds = Double(ask.ms) / 1000
+            var picture: CGImage?
+            // The picture is kept and sent under this: the ask's own second, or for an archive's minute, the minute's.
+            var keep = ask.ms
+            if let extractor {
+                // What the player holds of the file first, which asks the source for nothing: the first
+                // keyframe of the segment that holds the position. Past that, the extractor's own reading.
+                if engine.supportsCacheBackedStills {
+                    picture = await engine.scrubThumbnail(atSeconds: seconds, maxWidth: Self.width)
+                }
+                if picture == nil {
+                    picture = await extractor.thumbnail(at: seconds, maxWidth: Self.width)
+                }
+            } else if let archive {
+                // What the player holds since the last seek: the picture at the second, with no connection.
+                let within = seconds - offset
+                if within >= 0, engine.supportsCacheBackedStills {
+                    picture = await engine.scrubThumbnail(atSeconds: within, maxWidth: Self.width)
+                }
+                if picture == nil {
+                    let minute = min(Int(ask.ms / 60_000), archive.minutes - 1)
+                    keep = Int64(minute) * 60_000
+                    // The minute's picture, made once and then kept; else the archive from that minute,
+                    // one connection for the one picture, closed again at once.
+                    if !ThumbnailStore.has(Self.path(file: file, ms: keep)),
+                       let address = URL(string: archive.address(from: minute)) {
+                        let fresh = engine.makeFrameExtractor(url: address, httpHeaders: headers)
+                        picture = await fresh.thumbnail(at: 0, maxWidth: Self.width)
+                        await fresh.shutdown()
+                    }
+                }
+            } else {
+                picture = await engine.liveScrubThumbnail(atSessionSeconds: seconds, maxWidth: Self.width)
+            }
             let jpeg = picture.flatMap { Self.jpeg($0) }
             guard let self else { return }
             self.working = false
             guard file == self.file else { return self.pump() }
-            if let jpeg {
+            let kept = ThumbnailStore.has(self.path(keep))
+            if jpeg != nil || kept {
                 self.madeOne = true
                 self.tries[ask.ms] = nil
-                ThumbnailStore.keep(self.path(ask.ms), jpeg)
+                if let jpeg { ThumbnailStore.keep(self.path(keep), jpeg) }
                 // A newer ask went past this one; it's kept for when the row comes back to it.
-                if self.wanted == nil, ask.ms != ask.showing { self.answer(ask.ms) }
+                if self.wanted == nil, keep != ask.showing { self.answer(keep) }
             } else {
                 self.missed(ask)
             }
@@ -121,6 +188,8 @@ final class Thumbnails {
      * the page is told there are none only once the file has given nothing for a while.
      */
     private func missed(_ ask: (ms: Int64, showing: Int64?)) {
+        // A live channel has none outside what it keeps yet, which isn't the channel having none.
+        if engine.isLive { return }
         let now = CACurrentMediaTime()
         if firstMiss == nil { firstMiss = now }
         let count = (tries[ask.ms] ?? 0) + 1
@@ -141,7 +210,8 @@ final class Thumbnails {
         retry?.cancel()
         let item = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
-                guard let self, self.wanted == nil, self.extractor != nil, !self.hasNone else { return }
+                guard let self, self.wanted == nil, self.extractor != nil || self.archive != nil, !self.hasNone
+                else { return }
                 self.wanted = ask
                 self.pump()
             }
@@ -162,6 +232,10 @@ final class Thumbnails {
     }
 
     private func path(_ ms: Int64) -> String {
+        Self.path(file: file, ms: ms)
+    }
+
+    private static func path(file: Int, ms: Int64) -> String {
         "\(ThumbnailStore.prefix)\(file)-\(ms).jpg"
     }
 
