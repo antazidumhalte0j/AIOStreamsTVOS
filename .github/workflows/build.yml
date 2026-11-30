@@ -148,15 +148,22 @@ jobs:
           if-no-files-found: error
 
 
+      # The release's notes are .github/release-notes/<tag>.md where the tag has one, so the release is
+      # published with them rather than having them pasted over the default afterwards.
       - name: Publish the tagged release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" "$IPA" \
-            --title "$GITHUB_REF_NAME" \
-            --notes "Unsigned build. Sign it with your own Apple ID to install, or add the AltStore-format source (https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/altstore/source.json) to an Apple TV sideloader that reads it." \
-            --verify-tag
+          notes=".github/release-notes/$GITHUB_REF_NAME.md"
+          if [ -f "$notes" ]; then
+            gh release create "$GITHUB_REF_NAME" "$IPA" --title "$GITHUB_REF_NAME" --notes-file "$notes" --verify-tag
+          else
+            gh release create "$GITHUB_REF_NAME" "$IPA" \
+              --title "$GITHUB_REF_NAME" \
+              --notes "Unsigned build. Sign it with your own Apple ID to install, or add the AltStore-format source (https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/altstore/source.json) to an Apple TV sideloader that reads it." \
+              --verify-tag
+          fi
 
       # The AltStore-format source, which SideStore and the Apple TV sideloaders read too, gets the
       # release's version, size and link, committed to main. A push made with the workflow's own
